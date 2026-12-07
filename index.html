@@ -325,10 +325,47 @@ const cleanToks = txt => txt.split(/\s+/).filter(t => { const n = norm(t); if (!
   return !(Date.now() < echoUntil && echoWords.has(n)); });
 let qaProg = 0;
 /* Quran AI's verdict on a finished piece of speech: if it heard the words you're on, move forward (and cancel any pending "لا") */
+function findCurrent(toks) {
+  if (pos > lastWordIdx()) return -1;
+  let first = -1;
+  for (let i = 0; i < toks.length; i++) {
+    if (!match(toks[i], words[pos].t)) continue;
+    if (first < 0) first = i;
+    /* prefer a spot where the word before also lines up (handles repeated words like كلا سيعلمون ثم كلا سيعلمون) */
+    if (i === 0 || pos === 0 || match(toks[i - 1], words[pos - 1].t)) return i;
+  }
+  return first === 0 ? 0 : (first > 0 && !toks.slice(0, first).some(t => words.slice(Math.max(0, pos - 8), pos).some(w => match(t, w.t))) ? first : -1);
+}
+/* live: move forward on words Quran AI is sure of, without waiting for a pause. Never says "لا" by itself. */
+function liveAdvance(text) {
+  if (!wantOn || state === 'idle' || state === 'done' || state === 'paused') return;
+  const toks = cleanToks(text); lastLive = toks.join(' '); showHeard();
+  let i = findCurrent(toks); if (i < 0) return;
+  const g0 = gen;
+  for (; i < toks.length && pos <= lastWordIdx() && g0 === gen && state !== 'done'; i++) {
+    if (match(toks[i], words[pos].t)) correct();
+    else if (words[pos + 1] && match(toks[i], words[pos].t + words[pos + 1].t)) { correct(); correct(); }
+    else if (i + 1 < toks.length && match(toks[i] + toks[i + 1], words[pos].t)) { correct(); i++; }
+    else break;
+  }
+}
+let lastLive = '';
+/* after a pause: drop the words that live mode already accepted, check only the rest */
+function unseenPart(text, startPos) {
+  const toks = cleanToks(text); let i = 0, k = startPos;
+  while (i < toks.length && k < pos) {
+    if (match(toks[i], words[k].t)) { i++; k++; }
+    else if (words[k + 1] && match(toks[i], words[k].t + words[k + 1].t)) { i++; k += 2; }
+    else if (i + 1 < toks.length && match(toks[i] + toks[i + 1], words[k].t)) { i += 2; k++; }
+    else if (words[k + 1] && match(toks[i], words[k + 1].t)) { k++; }
+    else i++;
+  }
+  return toks.slice(i).join(' ');
+}
 function refereeHeard(text) {
   if (!wantOn || state === 'idle' || state === 'done' || state === 'paused') return;
   const toks = cleanToks(text); lastRef = toks.join(' '); showHeard();
-  let i = toks.findIndex(t => pos <= lastWordIdx() && match(t, words[pos].t));
+  let i = findCurrent(toks);
   if (i < 0) return;
   const g0 = gen;
   for (; i < toks.length && pos <= lastWordIdx() && g0 === gen && state !== 'done'; i++) {
@@ -453,7 +490,7 @@ const IOS_NOT_SAFARI = IS_IOS && /CriOS|FxiOS|EdgiOS|OPiOS|GSA\//.test(navigator
 if (IOS_NOT_SAFARI) document.addEventListener('DOMContentLoaded', () => {}, { once: true });
 /* a small live line showing what the mic is hearing, so you can tell if it's working */
 function showHeard() { const el = $('heardLine'); if (!el) return; const t = (finalTxt + ' ' + partialTxt).trim().split(/\s+/).slice(-8).join(' ');
-  let ref = ''; try { if (comboOn()) ref = qa.ready ? (lastRef ? `  · Quran AI: ${lastRef.split(' ').slice(-6).join(' ')}` : '  · Quran AI checking') : `  · Quran AI loading ${qaProg}%`; } catch (e) {}
+  let ref = ''; try { if (engine === 'quran' && lastLive && !t) ref = ' Hearing: ' + lastLive.split(' ').slice(-8).join(' '); if (comboOn()) ref = qa.ready ? (lastRef ? `  · Quran AI: ${lastRef.split(' ').slice(-6).join(' ')}` : '  · Quran AI checking') : `  · Quran AI loading ${qaProg}%`; } catch (e) {}
   el.textContent = (wantOn ? '🎙 ' : '') + (t ? 'Hearing: ' + t : wantOn ? 'Listening… (nothing heard yet)' : '') + ref + (lastErr ? `  · mic error: ${lastErr}` : ''); }
 let skipTxt = '', engine = null, dict = null, wantOn = false, rec = null, webPausing = false;
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -474,7 +511,7 @@ const useQuranAI = () => earMode() === 'quran';
 const comboOn = () => engine !== 'quran' && qa.role === 'referee' && wantOn;
 const qa = (() => {
   let worker = null, ready = false, loading = false, busy = false, stream = null, actx = null, node = null, src = null;
-  let role = 'primary', speed = 300, partialId = -1, seg = [], segLen = 0, speaking = false, silentMs = 0, noise = 0.004, segId = 0, lastPartialAt = 0, preroll = [], queue = [];
+  let segStarts = {}, role = 'primary', speed = 300, partialId = -1, seg = [], segLen = 0, speaking = false, silentMs = 0, noise = 0.004, segId = 0, lastPartialAt = 0, preroll = [], queue = [];
   const SR16 = 16000;
   const workerSrc = `
     let asr = null;
@@ -502,8 +539,8 @@ const qa = (() => {
       if (wantOn && role === 'primary') setStatus('Listening…', 'Quran AI is ready. Recite.'); pump(); }
     else if (m.type === 'text') { busy = false; speed = speed * 0.6 + (m.ms / Math.max(0.5, m.secs)) * 0.4;  /* ms of work per second of audio */
       if (role === 'referee') { if (m.final && m.text) refereeHeard(m.text); pump(); return; }
-      if (m.final) { if (partialId === m.id) partialTxt = ''; if (m.text) finalTxt += ' ' + m.text; onHeard(true); }
-      else if (m.id === segId && speaking) { partialId = m.id; partialTxt = m.text; onHeard(); }
+      if (m.final) { const rest = m.text ? unseenPart(m.text, segStarts[m.id] ?? pos) : ''; delete segStarts[m.id]; if (rest) finalTxt += ' ' + rest; onHeard(true); }
+      else if (m.text) { liveAdvance(m.text); }
       pump(); }
     else if (m.type === 'error') { busy = false; lastErr = m.error; showHeard();
       if (!ready && role === 'referee') { loading = false; role = 'off'; note(); return; }
@@ -518,8 +555,10 @@ const qa = (() => {
   function pump() { if (!ready || busy || !worker) return;
     const job = queue.shift();
     if (job) { busy = true; worker.postMessage({ type: 'run', id: job.id, final: true, audio: job.audio }, [job.audio.buffer]); return; }
-    if (role === 'primary' && speaking && speed < 450 && segLen > SR16 * 0.8 && Date.now() - lastPartialAt > 1000) { lastPartialAt = Date.now(); busy = true;
-      worker.postMessage({ type: 'run', id: segId, final: false, audio: concat(seg, segLen) }); } }
+    /* live: keep checking the last ~3.5 s while you recite, so you never have to stop */
+    if (role === 'primary' && speaking && segLen > SR16 * 0.7 && Date.now() - lastPartialAt > 350) { lastPartialAt = Date.now(); busy = true;
+      const all = concat(seg, segLen), win = all.length > SR16 * 3.5 ? all.slice(all.length - SR16 * 3.5) : all;
+      worker.postMessage({ type: 'run', id: segId, final: false, audio: win }, [win.buffer]); } }
   const concat = (parts, n) => { const out = new Float32Array(n); let o = 0; for (const p of parts) { out.set(p, o); o += p.length; } return out; };
   function endSeg() { speaking = false; silentMs = 0;
     if (segLen > SR16 * 0.25) queue.push({ id: segId, audio: concat(seg, segLen) });
@@ -533,10 +572,10 @@ const qa = (() => {
     let e = 0; for (let i = 0; i < d.length; i++) e += d[i] * d[i]; const rms = Math.sqrt(e / d.length), ms = 1000 * d.length / SR16;
     if (!speaking) noise = noise * 0.95 + Math.min(rms, 0.05) * 0.05;
     const loud = rms > Math.max(0.01, noise * 2.8);
-    if (loud) { if (role === 'primary') { startedTalking = true; heardAt = Date.now(); } if (!speaking) { speaking = true; seg = preroll.slice(); segLen = seg.reduce((a, p) => a + p.length, 0); partialTxt = ''; }
+    if (loud) { if (role === 'primary') { startedTalking = true; heardAt = Date.now(); } if (!speaking) { speaking = true; segStarts[segId] = pos; seg = preroll.slice(); segLen = seg.reduce((a, p) => a + p.length, 0); partialTxt = ''; }
       silentMs = 0; }
     if (speaking) { seg.push(d); segLen += d.length; if (!loud) silentMs += ms;
-      if (silentMs > 600 || segLen > SR16 * (speed < 450 ? 9 : 4)) endSeg(); else pump(); }
+      if (silentMs > 600 || segLen > SR16 * 12) endSeg(); else pump(); }
     else { preroll.push(d); let pl = preroll.reduce((a, p) => a + p.length, 0); while (pl > SR16 * 0.3) pl -= preroll.shift().length; }
   }
   async function start(r = 'primary') {
@@ -799,7 +838,7 @@ voiceMode = store('hifz-voice') || 'teacher'; $('voiceSel').value = voiceMode;
 let startS = store('hifz-surah'); if (typeof startS !== 'number' || !SURAHS[startS]) startS = SURAHS.findIndex(s => s.id === 78);
 $('surah').value = startS; loadSurah(startS);
 if (store('hifz-hf')) setMode(true);
-window.__t = { qa, qaStartNoMic: () => { wantOn = true; engine = 'quran'; micUI(true); state = 'listening'; qa.load(); }, get words() { return words; }, match, norm, get pos() { return pos; }, get state() { return state; } };
+window.__t = { get lastLive() { return lastLive; }, qa, qaStartNoMic: () => { wantOn = true; engine = 'quran'; micUI(true); state = 'listening'; qa.load(); }, get words() { return words; }, match, norm, get pos() { return pos; }, get state() { return state; } };
 }
 </script>
 </body>
