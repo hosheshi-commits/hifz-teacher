@@ -182,7 +182,7 @@ body.handsfree #mic{width:88px;height:88px}
 </div>
 <div class="bar"><div class="bar-in">
   <button id="mic" aria-label="Start reciting"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button>
-  <div><div id="status">Tap the mic and begin</div><div id="detail"></div><div id="hintTxt"></div></div>
+  <div><div id="status">Tap the mic and begin</div><div id="detail"></div><div id="heardLine" class="small" dir="auto"></div><div id="hintTxt"></div></div>
   <div class="acts">
     <button id="hintBtn">Hint</button>
     <button id="hearBtn">Hear ayah</button>
@@ -320,7 +320,7 @@ let echoWords = new Set(), echoUntil = 0;
 const OPENERS = () => new Set(['اعوذ', 'بالله', 'من', 'الشيطان', 'الرجيم', 'الشيطانالرجيم', ...(SURAHS[S].id === 1 || SURAHS[S].id === 9 ? [] : ['بسم', 'الله', 'الرحمن', 'الرحيم'])]);
 const cleanToks = txt => txt.split(/\s+/).filter(t => { const n = norm(t); if (!n || FILLERS.has(n)) return false;
   return !(Date.now() < echoUntil && echoWords.has(n)); });
-function onHeard() {
+function onHeard() { showHeard();
   if (Date.now() < muteUntil) { resetHeard(); return; }
   const toks = cleanToks(finalTxt + ' ' + partialTxt);
   /* only a NEW word restarts the hint timer; the mic re-guessing old words doesn't */
@@ -421,6 +421,11 @@ function startOver() { const a = words[Math.min(pos, words.length - 1)].a; pos =
 function summary() { const s = Object.values(mistakes).reduce((x, y) => x + y, 0); return s ? 'Tap an ayah below to drill it until it’s clean.' : 'No slips logged.'; }
 
 /* ---------- ears ---------- */
+const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+let lastErr = '';
+/* a small live line showing what the mic is hearing, so you can tell if it's working */
+function showHeard() { const el = $('heardLine'); if (!el) return; const t = (finalTxt + ' ' + partialTxt).trim().split(/\s+/).slice(-8).join(' ');
+  el.textContent = (wantOn ? '🎙 ' : '') + (t ? 'Hearing: ' + t : wantOn ? 'Listening… (nothing heard yet)' : '') + (lastErr ? `  · mic error: ${lastErr}` : ''); }
 let skipTxt = '', engine = null, dict = null, wantOn = false, rec = null, webPausing = false;
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 try { window.claude?.use('dictation').then(d => { dict = d; note(); }); window.claude?.use('tts').then(t => { ctts = t; note(); }); } catch (e) {}
@@ -442,11 +447,15 @@ function startEngine() {
   if (SR) { engine = 'web';
     rec = new SR(); rec.lang = 'ar-SA'; rec.continuous = true; rec.interimResults = true;
     rec.onresult = e => { if (!wantOn) return; if (Date.now() < muteUntil) { resBase = e.results.length; return; } let f = '', p = ''; resLen = e.results.length; for (const r of [...e.results].slice(resBase)) (r.isFinal ? (f += ' ' + r[0].transcript) : (p += ' ' + r[0].transcript)); finalTxt = f; partialTxt = p.trim(); onHeard(); };
-    rec.onerror = e => { if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { wantOn = false; micUI(false); setStatus('Microphone blocked here', 'Open the page in Chrome or Safari, or type below.'); } };
-    rec.onend = () => { if (wantOn && !webPausing) { resetHeard(); resBase = resLen = 0; try { rec.start(); } catch (e) {} } };
+    rec.onerror = e => { lastErr = e.error; showHeard();
+      if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { wantOn = false; micUI(false);
+        setStatus('Speech recognition is turned off on this phone', IS_IOS ? 'iPhone: Settings → General → Keyboard → turn on Enable Dictation (and allow Siri & Dictation for Safari), then reload.' : 'Allow the microphone for this site in the browser settings, then reload.'); }
+      else if (e.error === 'language-not-supported') { setStatus('Arabic speech recognition isn’t available here', 'Add Arabic as a dictation language: Settings → General → Keyboard → Dictation Languages.'); } };
+    rec.onend = () => { if (wantOn && !webPausing) { resetHeard(); resBase = resLen = 0;
+      setTimeout(() => { if (!wantOn || webPausing) return; try { rec.start(); } catch (e) { lastErr = 'restart blocked'; showHeard(); wantOn = false; micUI(false); setStatus('The mic stopped', 'Tap the mic to carry on.'); } }, 250); } };
     resBase = resLen = 0; try { rec.start(); } catch (e) {} return;
   }
-  wantOn = false; micUI(false); setStatus('No speech recognition here', 'Type below to practise.');
+  wantOn = false; micUI(false); setStatus('This browser can’t listen to speech', IS_IOS ? 'Open the link in Safari (not Chrome) on your iPhone.' : 'Open the link in Chrome.');
 }
 async function restartDict() {
   for (let i = 0; i < 4 && wantOn; i++) {
@@ -456,7 +465,7 @@ async function restartDict() {
   return false;
 }
 function stopEngine() { wantOn = false; micUI(false); try { engine === 'dict' ? dict.stop() : rec && rec.stop(); } catch (e) {} }
-function micUI(on) { keepAwake(on); $('mic').classList.toggle('on', on); $('mic').setAttribute('aria-label', on ? 'Pause' : 'Start reciting'); }
+function micUI(on) { setTimeout(showHeard, 0); keepAwake(on); $('mic').classList.toggle('on', on); $('mic').setAttribute('aria-label', on ? 'Pause' : 'Start reciting'); }
 const wakeAudio = () => { if (!ac) { try { ac = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} } else ac.resume?.(); };
 
 /* ---------- controls ---------- */
