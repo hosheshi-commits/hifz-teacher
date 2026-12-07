@@ -103,9 +103,6 @@ body.handsfree #mic{width:88px;height:88px}
 </style>
 </head>
 <body>
-<div id="iosBanner" hidden style="background:var(--frame);color:#fff;padding:12px 16px;font-size:16px;line-height:1.4">
-  <b>Open this page in Safari.</b> On iPhone, only Safari can hear your recitation — Chrome can’t.
-  Tap the share button → <b>Open in Safari</b>, or copy the link into Safari.</div>
 <header>
   <div class="top">
     <div>
@@ -169,6 +166,8 @@ body.handsfree #mic{width:88px;height:88px}
     <div class="sheet-top"><h2 id="setTitle">Teacher settings</h2><button id="setDone" class="go-l">Done</button></div>
     <p class="small">Changes apply right away. Your place and the mic stay as they are.</p>
     <div class="setlist">
+    <label class="o set">Listening <select id="earSel"><option value="auto">Automatic</option><option value="quran">Quran AI (works in any browser)</option><option value="browser">Phone’s built-in dictation</option></select></label>
+    <p class="small" id="qaInfo" style="margin:-4px 0 0">Quran AI is trained on Quran recitation and runs on your device. It downloads once (about 100 MB), then works offline.</p>
     <div class="o set"><span>Teacher’s voice speaks</span><div class="seg" role="group" aria-label="Teacher language"><button type="button" id="lAr" aria-pressed="true">العربية</button><button type="button" id="lEn" aria-pressed="false">English</button></div></div>
     <label class="o set">Arabic voice <span class="vrow"><select id="arVoice"></select><button type="button" class="vtest" data-l="ar" aria-label="Test Arabic voice">▶ Test</button></span></label>
     <label class="o set">English voice <span class="vrow"><select id="enVoice"></select><button type="button" class="vtest" data-l="en" aria-label="Test English voice">▶ Test</button></span></label>
@@ -434,13 +433,102 @@ function showHeard() { const el = $('heardLine'); if (!el) return; const t = (fi
   el.textContent = (wantOn ? '🎙 ' : '') + (t ? 'Hearing: ' + t : wantOn ? 'Listening… (nothing heard yet)' : '') + (lastErr ? `  · mic error: ${lastErr}` : ''); }
 let skipTxt = '', engine = null, dict = null, wantOn = false, rec = null, webPausing = false;
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+/* ================= Quran AI: on-device, Quran-trained speech recognition =================
+   Model: tarteel-ai/whisper-base-ar-quran (ONNX export "iqbalaesthetic/Basira"), run with transformers.js.
+   The mic audio never leaves the device. */
+const QA_CFG = Object.assign({ tjs: 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2/dist/transformers.min.js',
+  model: 'iqbalaesthetic/Basira', dtype: 'q8', device: 'wasm', localPath: null, wasmPaths: null }, window.HIFZ_QA || {});
+const qaOn = () => { try { return useQuranAI(); } catch (e) { return false; } };
+const useQuranAI = () => { const c = store('hifz-ear') || 'auto'; return c === 'quran' || (c === 'auto' && !dict); };
+const qa = (() => {
+  let worker = null, ready = false, loading = false, busy = false, stream = null, actx = null, node = null, src = null;
+  let speed = 300, partialId = -1, seg = [], segLen = 0, speaking = false, silentMs = 0, noise = 0.004, segId = 0, lastPartialAt = 0, preroll = [], queue = [];
+  const SR16 = 16000;
+  const workerSrc = `
+    let asr = null;
+    self.onmessage = async (e) => { const m = e.data;
+      try {
+        if (m.type === 'load') {
+          const T = await import(m.cfg.tjs);
+          if (m.cfg.localPath) { T.env.localModelPath = m.cfg.localPath; T.env.allowRemoteModels = false; T.env.allowLocalModels = true; } else T.env.allowLocalModels = false;
+          if (m.cfg.wasmPaths) T.env.backends.onnx.wasm.wasmPaths = m.cfg.wasmPaths;
+          asr = await T.pipeline('automatic-speech-recognition', m.cfg.model, { dtype: m.cfg.dtype, device: m.cfg.device,
+            progress_callback: (p) => { if (p.status === 'progress' && p.total > 1e6) self.postMessage({ type: 'progress', file: p.file, loaded: p.loaded, total: p.total }); } });
+          try { await asr(new Float32Array(16000), {}); } catch (e) {}  /* warm-up so the first real word is fast */
+          self.postMessage({ type: 'ready' });
+        } else if (m.type === 'run') {
+          const t0 = performance.now(); const out = await asr(m.audio, {});
+          self.postMessage({ type: 'text', id: m.id, final: m.final, ms: performance.now() - t0, secs: m.audio.length / 16000, text: (out && out.text || '').trim() });
+        }
+      } catch (err) { self.postMessage({ type: 'error', error: String(err && err.message || err), id: m.id }); }
+    };`;
+  const prog = {};
+  function onMsg(e) { const m = e.data;
+    if (m.type === 'progress') { prog[m.file] = m; const l = Object.values(prog).reduce((a, p) => a + p.loaded, 0), t = Object.values(prog).reduce((a, p) => a + p.total, 0);
+      setStatus(`Getting Quran AI ready… ${Math.round(100 * l / t)}%`, 'One-time download (about 100 MB). After this it works offline.'); }
+    else if (m.type === 'ready') { ready = true; loading = false; store('hifz-qa-ready', 1); note();
+      if (wantOn) setStatus('Listening…', 'Quran AI is ready. Recite.'); pump(); }
+    else if (m.type === 'text') { busy = false; speed = speed * 0.6 + (m.ms / Math.max(0.5, m.secs)) * 0.4;  /* ms of work per second of audio */
+      if (Date.now() < muteUntil) { pump(); return; }
+      if (m.final) { if (partialId === m.id) partialTxt = ''; if (m.text) finalTxt += ' ' + m.text; onHeard(); }
+      else if (m.id === segId && speaking) { partialId = m.id; partialTxt = m.text; onHeard(); }
+      pump(); }
+    else if (m.type === 'error') { busy = false; lastErr = m.error; showHeard();
+      if (!ready) { loading = false; setStatus('Quran AI couldn’t load', 'Check your connection and tap the mic again. (' + m.error.slice(0, 80) + ')'); stopEngine(); } else pump(); }
+  }
+  function load() { if (ready || loading) return; loading = true;
+    worker = new Worker(URL.createObjectURL(new Blob([workerSrc], { type: 'text/javascript' })), { type: 'module' });
+    worker.onmessage = onMsg; worker.onerror = (e) => { lastErr = e.message || 'worker error'; showHeard(); };
+    worker.postMessage({ type: 'load', cfg: QA_CFG });
+    if (!store('hifz-qa-ready')) setStatus('Getting Quran AI ready…', 'One-time download (about 100 MB). Best on Wi-Fi.'); }
+  /* finished pieces of speech go first; a live "so far" guess only when nothing is waiting */
+  function pump() { if (!ready || busy || !worker) return;
+    const job = queue.shift();
+    if (job) { busy = true; worker.postMessage({ type: 'run', id: job.id, final: true, audio: job.audio }, [job.audio.buffer]); return; }
+    if (speaking && speed < 450 && segLen > SR16 * 0.8 && Date.now() - lastPartialAt > 1000) { lastPartialAt = Date.now(); busy = true;
+      worker.postMessage({ type: 'run', id: segId, final: false, audio: concat(seg, segLen) }); } }
+  const concat = (parts, n) => { const out = new Float32Array(n); let o = 0; for (const p of parts) { out.set(p, o); o += p.length; } return out; };
+  function endSeg() { speaking = false; silentMs = 0;
+    if (segLen > SR16 * 0.25) queue.push({ id: segId, audio: concat(seg, segLen) });
+    seg = []; segLen = 0; segId++; pump(); }
+  /* simple voice detector: speech is anything clearly louder than the room */
+  function onAudio(buf, rate) {
+    if (!wantOn) return;
+    const ratio = rate / SR16, n = Math.floor(buf.length / ratio), d = new Float32Array(n);
+    for (let i = 0; i < n; i++) d[i] = buf[Math.floor(i * ratio)];
+    if (Date.now() < muteUntil) { if (speaking) { seg = []; segLen = 0; speaking = false; segId++; } preroll = []; return; }
+    let e = 0; for (let i = 0; i < d.length; i++) e += d[i] * d[i]; const rms = Math.sqrt(e / d.length), ms = 1000 * d.length / SR16;
+    if (!speaking) noise = noise * 0.95 + Math.min(rms, 0.05) * 0.05;
+    const loud = rms > Math.max(0.01, noise * 2.8);
+    if (loud) { if (!speaking) { speaking = true; seg = preroll.slice(); segLen = seg.reduce((a, p) => a + p.length, 0); partialTxt = ''; }
+      silentMs = 0; }
+    if (speaking) { seg.push(d); segLen += d.length; if (!loud) silentMs += ms;
+      if (silentMs > 600 || segLen > SR16 * (speed < 450 ? 9 : 4)) endSeg(); else pump(); }
+    else { preroll.push(d); let pl = preroll.reduce((a, p) => a + p.length, 0); while (pl > SR16 * 0.3) pl -= preroll.shift().length; }
+  }
+  async function start() {
+    load();
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+    } catch (e) { wantOn = false; micUI(false); lastErr = e.name; showHeard(); setStatus('Microphone not allowed', 'Allow the microphone for this site in your browser settings, then tap the mic.'); return; }
+    actx = new (window.AudioContext || window.webkitAudioContext)(); try { await actx.resume(); } catch (e) {}
+    src = actx.createMediaStreamSource(stream); node = actx.createScriptProcessor(2048, 1, 1);
+    node.onaudioprocess = (ev) => onAudio(ev.inputBuffer.getChannelData(0).slice(), actx.sampleRate);
+    const sink = actx.createGain(); sink.gain.value = 0; src.connect(node); node.connect(sink); sink.connect(actx.destination);
+    seg = []; segLen = 0; speaking = false; queue = []; segId++;
+    if (ready) setStatus('Listening…', 'Recite.');
+  }
+  function stop() { try { node && node.disconnect(); src && src.disconnect(); } catch (e) {} try { stream && stream.getTracks().forEach(t => t.stop()); } catch (e) {}
+    try { actx && actx.close(); } catch (e) {} node = src = stream = actx = null; seg = []; segLen = 0; speaking = false; queue = []; segId++; }
+  return { start, stop, load, feed: onAudio, get ready() { return ready; } };
+})();
 try { window.claude?.use('dictation').then(d => { dict = d; note(); }); window.claude?.use('tts').then(t => { ctts = t; note(); }); } catch (e) {}
-function note() { const v = bestVoice(); $('engineNote').textContent = (teacherLang === 'en' ? `English teacher voice: ${bestVoice('en')?.name || 'none found'}. ` : '') + (dict ? 'Listening with Claude dictation. ' : SR ? 'Listening with your browser’s Arabic speech recognition. ' : 'Speech recognition isn’t available here. Open this page in Chrome, or type below. ') + (v ? `Teacher speaks with ${v.name}.` : ctts ? 'Teacher speaks with a Claude voice.' : 'No Arabic voice on this device.'); }
+function note() { const v = bestVoice(); $('engineNote').textContent = (teacherLang === 'en' ? `English teacher voice: ${bestVoice('en')?.name || 'none found'}. ` : '') + (qaOn() ? (qa.ready ? 'Listening with Quran AI (on this device). ' : 'Listening with Quran AI (downloads on first use). ') : dict ? 'Listening with Claude dictation. ' : SR ? 'Listening with your browser’s Arabic speech recognition. ' : 'Speech recognition isn’t available here. Open this page in Chrome, or type below. ') + (v ? `Teacher speaks with ${v.name}.` : ctts ? 'Teacher speaks with a Claude voice.' : 'No Arabic voice on this device.'); }
 note();
 
 function startEngine() {
-  if (IOS_NOT_SAFARI) { wantOn = false; micUI(false); setStatus('Open this page in Safari', 'On iPhone, Chrome can’t turn speech into text. Safari can.'); return; }
   wantOn = true; resetHeard();
+  if (useQuranAI()) { engine = 'quran'; return qa.start(); }
   if (dict) { engine = 'dict';
     if (!dictBound) { dictBound = true;
       /* whatever the mic caught while the teacher was talking is skipped */
@@ -471,13 +559,12 @@ async function restartDict() {
   if (wantOn) { wantOn = false; micUI(false); setStatus('The mic stopped', 'Tap the mic once to keep going.'); }
   return false;
 }
-function stopEngine() { wantOn = false; micUI(false); try { engine === 'dict' ? dict.stop() : rec && rec.stop(); } catch (e) {} }
+function stopEngine() { wantOn = false; micUI(false); try { engine === 'quran' ? qa.stop() : engine === 'dict' ? dict.stop() : rec && rec.stop(); } catch (e) {} }
 function micUI(on) { setTimeout(showHeard, 0); keepAwake(on); $('mic').classList.toggle('on', on); $('mic').setAttribute('aria-label', on ? 'Pause' : 'Start reciting'); }
 const wakeAudio = () => { if (!ac) { try { ac = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} } else ac.resume?.(); };
 
 /* ---------- controls ---------- */
 $('mic').onclick = () => {
-  if (IOS_NOT_SAFARI) { setStatus('Open this page in Safari', 'On iPhone, Chrome can’t turn speech into text. Safari can.'); return; }
   wakeAudio();
   if (wantOn) { stopEngine(); hush(); state = state === 'done' ? 'done' : 'idle'; setStatus('Paused', 'Tap the mic to keep going. Nothing is checked while paused.'); return; }
   if (state === 'done') restart();
@@ -510,6 +597,8 @@ $('setBtn').onclick = openSet; $('setDone').onclick = closeSet;
 $('setPop').onclick = e => { if (e.target === e.currentTarget) closeSet(); };
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('setPop').hidden) closeSet(); });
 function setLang(l) { teacherLang = l; store('hifz-lang', l); $('lAr').setAttribute('aria-pressed', l === 'ar'); $('lEn').setAttribute('aria-pressed', l === 'en'); note(); }
+$('earSel').onchange = e => { store('hifz-ear', e.target.value); if (wantOn) { stopEngine(); setStatus('Listening changed', 'Tap the mic to start again.'); } note(); };
+$('earSel').value = store('hifz-ear') || 'auto';
 $('lAr').onclick = () => setLang('ar'); $('lEn').onclick = () => setLang('en');
 function fillVoices() {
   for (const l of ['ar', 'en']) { const sel = $(l + 'Voice'), vs = voicesFor(l), cur = bestVoice(l);
@@ -672,8 +761,7 @@ voiceMode = store('hifz-voice') || 'teacher'; $('voiceSel').value = voiceMode;
 let startS = store('hifz-surah'); if (typeof startS !== 'number' || !SURAHS[startS]) startS = SURAHS.findIndex(s => s.id === 78);
 $('surah').value = startS; loadSurah(startS);
 if (store('hifz-hf')) setMode(true);
-if (IOS_NOT_SAFARI) $('iosBanner').hidden = false;
-window.__t = { get words() { return words; }, match, norm, get pos() { return pos; }, get state() { return state; } };
+window.__t = { qa, qaStartNoMic: () => { wantOn = true; engine = 'quran'; micUI(true); state = 'listening'; qa.load(); }, get words() { return words; }, match, norm, get pos() { return pos; }, get state() { return state; } };
 }
 </script>
 </body>
