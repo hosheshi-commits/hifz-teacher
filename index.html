@@ -50,7 +50,9 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid 
 body.handsfree .hf{display:block}
 body.handsfree .mushaf,body.handsfree .typer,body.handsfree #hintTxt,body.handsfree .screen-only{display:none}
 .bar{position:fixed;inset:auto 0 0 0;background:var(--panel);border-top:1px solid light-dark(#e6ded3,#2c2824);padding:12px max(5vw,16px) calc(12px + env(safe-area-inset-bottom))}
-.bar-in{max-width:1000px;margin:auto;display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:12px;align-items:center}
+.bar-in{max-width:1000px;margin:auto;display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:12px;align-items:center}
+/* mic on the right */
+.bar-in>#mic{grid-column:2;grid-row:1}.bar-in>div:not(.acts){grid-column:1;grid-row:1}.bar-in>.acts{grid-column:3;grid-row:1}
 #mic{width:64px;height:64px;border-radius:50%;padding:0;background:var(--frame);color:#fff;border:0;display:grid;place-items:center}
 body.handsfree #mic{width:88px;height:88px}
 #mic svg{width:28px;height:28px}
@@ -94,7 +96,7 @@ body.handsfree #mic{width:88px;height:88px}
 .review h2{font-size:20px;margin:0 0 8px}
 .chips{display:flex;flex-wrap:wrap;gap:8px}
 .small{font-size:14px;color:var(--mute)}
-@media(max-width:600px){h1{font-size:26px}.bar-in{grid-template-columns:auto minmax(0,1fr)}.acts{grid-column:1/-1;justify-content:stretch}.acts button{flex:1}}
+@media(max-width:600px){h1{font-size:26px}.bar-in{grid-template-columns:minmax(0,1fr) auto}.bar-in>.acts{grid-column:1/-1;grid-row:2;justify-content:stretch}.acts button{flex:1}}
 .step{display:inline-flex;align-items:center;gap:4px}
 .step button{min-width:44px;padding:0;font-size:20px;line-height:1}
 .step input{width:68px;text-align:center;padding:0 4px;-moz-appearance:textfield}
