@@ -311,11 +311,12 @@ const scrollCur = () => { if (handsfree) return; const el = textEl.querySelector
 let resBase = 0, resLen = 0;
 function resetHeard() { finalTxt = ''; partialTxt = ''; checked = 0; heardCount = 0; resBase = resLen; }
 function armStall() { clearTimeout(stallT); if (state === 'idle' || state === 'done' || state === 'paused') return;
+  if (!startedTalking) return;  /* the teacher waits for you to begin */
   /* count from the moment you last said a new word, not from when the mic finished guessing it */
   const since = heardAt ? Date.now() - heardAt : 0;
   stallT = setTimeout(giveHint, Math.max(400, hintSec * 1000 - since)); }
 
-let hintStyle = 'word', lastHeard = '', heardCount = 0, heardAt = 0, graceT = 0, graceSec = 1, hintSec = 5;
+let startedTalking = false, hintStyle = 'word', lastHeard = '', heardCount = 0, heardAt = 0, graceT = 0, graceSec = 1, hintSec = 5;
 /* ignore "aah/umm" thinking sounds, and the teacher's own words if the mic caught them */
 const FILLERS = new Set(['اه', 'ااه', 'اااه', 'ام', 'امم', 'اممم', 'مم', 'ممم', 'اوه', 'ايي']);
 let echoWords = new Set(), echoUntil = 0;
@@ -342,7 +343,7 @@ function onHeard() { showHeard();
   if (Date.now() < muteUntil) { resetHeard(); return; }
   const toks = cleanToks(finalTxt + ' ' + partialTxt);
   /* only a NEW word restarts the hint timer; the mic re-guessing old words doesn't */
-  if (toks.length > heardCount) { heardCount = toks.length; heardAt = Date.now(); if (state === 'listening' || state === 'mistake') armStall(); }
+  if (toks.length > heardCount) { heardCount = toks.length; heardAt = Date.now(); startedTalking = true; if (state === 'listening' || state === 'mistake') armStall(); }
   process(toks, partialTxt ? toks.length - 1 : toks.length);
   clearTimeout(settleT);
   if (partialTxt) settleT = setTimeout(() => process(cleanToks(finalTxt + ' ' + partialTxt), Infinity), 1200);
@@ -466,7 +467,8 @@ function earMode() { const c = store('hifz-ear') || 'auto', fast = !!(dict || SR
   if (c === 'quran' || !fast) return 'quran';
   if (c === 'browser') return 'fast';
   if (c === 'combo') return 'combo';
-  return IS_IOS && !dict ? 'quran' : 'combo'; }
+  if (dict) return 'fast';
+  return IS_IOS ? 'quran' : 'combo'; }
 const useQuranAI = () => earMode() === 'quran';
 const comboOn = () => engine !== 'quran' && qa.role === 'referee' && wantOn;
 const qa = (() => {
@@ -509,7 +511,7 @@ const qa = (() => {
   }
   function load() { if (ready || loading) return; loading = true;
     worker = new Worker(URL.createObjectURL(new Blob([workerSrc], { type: 'text/javascript' })), { type: 'module' });
-    worker.onmessage = onMsg; worker.onerror = (e) => { lastErr = e.message || 'worker error'; showHeard(); };
+    worker.onmessage = onMsg; worker.onerror = (e) => { lastErr = e.message || 'worker error'; loading = false; if (role === 'referee') { role = 'off'; } showHeard(); note(); };
     worker.postMessage({ type: 'load', cfg: QA_CFG });
     if (!store('hifz-qa-ready') && role === 'primary') setStatus('Getting Quran AI ready…', 'One-time download (about 100 MB). Best on Wi-Fi.'); }
   /* finished pieces of speech go first; a live "so far" guess only when nothing is waiting */
@@ -601,7 +603,7 @@ $('mic').onclick = () => {
   wakeAudio();
   if (wantOn) { stopEngine(); hush(); state = state === 'done' ? 'done' : 'idle'; setStatus('Paused', 'Tap the mic to keep going. Nothing is checked while paused.'); return; }
   if (state === 'done') restart();
-  micUI(true); startEngine(); state = 'listening';
+  startedTalking = false; micUI(true); startEngine(); state = 'listening';
   setStatus('Listening…', `Start ayah ${words[pos].a + 1}`);
   if (handsfree) { clearTimeout(stallT); tsay('ابدأ', 'Begin.').then(armStall); } else armStall();
 };
@@ -666,7 +668,7 @@ $('to').onchange = e => { to = +e.target.value; if (to < from) from = to; liveRa
 $('surah').innerHTML = SURAHS.map((s, i) => `<option value="${i}">${s.id}. ${s.t} — ${s.n}</option>`).join('');
 $('surah').onchange = e => loadSurah(+e.target.value);
 let gen = 0;
-function restart() { gen++; clearTimeout(graceT); graceT = 0; pos = ayahStart[from]; hintLevel = 0; badPos = -1; cleanSet = new Set(); ayahHadMistake = false; ayahSlips = 0; hintEl.textContent = ''; resetHeard();
+function restart() { gen++; startedTalking = false; clearTimeout(graceT); graceT = 0; pos = ayahStart[from]; hintLevel = 0; badPos = -1; cleanSet = new Set(); ayahHadMistake = false; ayahSlips = 0; hintEl.textContent = ''; resetHeard();
   state = wantOn ? 'listening' : 'idle'; render(); window.scrollTo({ top: 0 }); setStatus(wantOn ? 'Listening…' : 'Tap the mic and begin', `Ayah ${from + 1}`); armStall(); }
 
 /* =================== LESSON: a teacher's class =================== */
