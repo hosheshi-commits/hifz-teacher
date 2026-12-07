@@ -242,7 +242,7 @@ const sysSpeak = (txt, rate, lang = 'ar') => new Promise((res, rej) => { const v
 if ('speechSynthesis' in window) speechSynthesis.onvoiceschanged = () => { note(); fillVoices(); };
 let speaking = Promise.resolve();
 const speak = (txt, rate = .85, echo = true, lang = 'ar') => (speaking = speaking.then(async () => {
-  muteUntil = Date.now() + 60000; resetHeard();
+  muteUntil = Date.now() + 60000; if (engine !== 'quran') resetHeard();
   if (echo) { echoWords = new Set(txt.split(/[\s،]+/).map(norm).filter(Boolean)); echoUntil = Infinity; } else echoUntil = 0;
   let resume = false;
   try {
@@ -259,7 +259,7 @@ const speak = (txt, rate = .85, echo = true, lang = 'ar') => (speaking = speakin
   } catch (e) { try { await sysSpeak(txt, rate, lang); } catch (x) {} }
   /* short gap so the mic doesn't catch the teacher's own voice */
   await new Promise(r => setTimeout(r, engine === 'dict' ? 0 : 300));
-  muteUntil = Date.now() + 250; resetHeard(); heardAt = 0; if (echoUntil) echoUntil = Date.now() + 2000;
+  muteUntil = Date.now() + 250; if (engine !== 'quran') resetHeard(); heardAt = 0; if (echoUntil) echoUntil = Date.now() + 2000;
   if (resume === 'web') { webPausing = false; resetHeard(); resBase = resLen = 0; if (wantOn) { try { rec.start(); } catch (e) {} } }
 }));
 /* the teacher's own words: Arabic or English. Quran words are always Arabic. */
@@ -339,8 +339,8 @@ function refereeHeard(text) {
   }
 }
 let lastRef = '';
-function onHeard() { showHeard();
-  if (Date.now() < muteUntil) { resetHeard(); return; }
+function onHeard(keep) { showHeard();
+  if (!keep && Date.now() < muteUntil) { resetHeard(); return; }
   const toks = cleanToks(finalTxt + ' ' + partialTxt);
   /* only a NEW word restarts the hint timer; the mic re-guessing old words doesn't */
   if (toks.length > heardCount) { heardCount = toks.length; heardAt = Date.now(); startedTalking = true; if (state === 'listening' || state === 'mistake') armStall(); }
@@ -426,6 +426,7 @@ function mistake(heard) {
 const hintN = c => hintStyle === 'word' || hintLevel >= 3 ? c.length : hintLevel === 1 ? 1 : Math.ceil(c.length / 2);
 function giveHint() {
   if (state === 'idle' || state === 'done' || state === 'paused' || pos >= words.length) return;
+  if (engine === 'quran' && wantOn && qa.busyNow()) { clearTimeout(stallT); stallT = setTimeout(giveHint, 700); return; }
   hintLevel = Math.min(3, hintLevel + 1); state = 'mistake'; ayahHadMistake = true; if (lesson) lesson.slips++;
   const c = clusters(words[pos].t), n = hintN(c);
   let frag = c.slice(0, n).join('');
@@ -500,9 +501,8 @@ const qa = (() => {
     else if (m.type === 'ready') { ready = true; loading = false; store('hifz-qa-ready', 1); note();
       if (wantOn && role === 'primary') setStatus('Listening…', 'Quran AI is ready. Recite.'); pump(); }
     else if (m.type === 'text') { busy = false; speed = speed * 0.6 + (m.ms / Math.max(0.5, m.secs)) * 0.4;  /* ms of work per second of audio */
-      if (Date.now() < muteUntil) { pump(); return; }
       if (role === 'referee') { if (m.final && m.text) refereeHeard(m.text); pump(); return; }
-      if (m.final) { if (partialId === m.id) partialTxt = ''; if (m.text) finalTxt += ' ' + m.text; onHeard(); }
+      if (m.final) { if (partialId === m.id) partialTxt = ''; if (m.text) finalTxt += ' ' + m.text; onHeard(true); }
       else if (m.id === segId && speaking) { partialId = m.id; partialTxt = m.text; onHeard(); }
       pump(); }
     else if (m.type === 'error') { busy = false; lastErr = m.error; showHeard();
@@ -533,7 +533,7 @@ const qa = (() => {
     let e = 0; for (let i = 0; i < d.length; i++) e += d[i] * d[i]; const rms = Math.sqrt(e / d.length), ms = 1000 * d.length / SR16;
     if (!speaking) noise = noise * 0.95 + Math.min(rms, 0.05) * 0.05;
     const loud = rms > Math.max(0.01, noise * 2.8);
-    if (loud) { if (!speaking) { speaking = true; seg = preroll.slice(); segLen = seg.reduce((a, p) => a + p.length, 0); partialTxt = ''; }
+    if (loud) { if (role === 'primary') { startedTalking = true; heardAt = Date.now(); } if (!speaking) { speaking = true; seg = preroll.slice(); segLen = seg.reduce((a, p) => a + p.length, 0); partialTxt = ''; }
       silentMs = 0; }
     if (speaking) { seg.push(d); segLen += d.length; if (!loud) silentMs += ms;
       if (silentMs > 600 || segLen > SR16 * (speed < 450 ? 9 : 4)) endSeg(); else pump(); }
@@ -541,10 +541,13 @@ const qa = (() => {
   }
   async function start(r = 'primary') {
     role = r; load();
+    /* iPhone only lets audio start during the tap itself, so do this before anything that waits */
+    if (!actx || actx.state === 'closed') actx = new (window.AudioContext || window.webkitAudioContext)();
+    try { actx.resume(); } catch (e) {}
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
     } catch (e) { if (role === 'referee') { role = 'off'; return; } wantOn = false; micUI(false); lastErr = e.name; showHeard(); setStatus('Microphone not allowed', 'Allow the microphone for this site in your browser settings, then tap the mic.'); return; }
-    actx = new (window.AudioContext || window.webkitAudioContext)(); try { await actx.resume(); } catch (e) {}
+    try { await actx.resume(); } catch (e) {}
     src = actx.createMediaStreamSource(stream); node = actx.createScriptProcessor(2048, 1, 1);
     node.onaudioprocess = (ev) => onAudio(ev.inputBuffer.getChannelData(0).slice(), actx.sampleRate);
     const sink = actx.createGain(); sink.gain.value = 0; src.connect(node); node.connect(sink); sink.connect(actx.destination);
@@ -552,8 +555,8 @@ const qa = (() => {
     if (ready) setStatus('Listening…', 'Recite.');
   }
   function stop() { try { node && node.disconnect(); src && src.disconnect(); } catch (e) {} try { stream && stream.getTracks().forEach(t => t.stop()); } catch (e) {}
-    try { actx && actx.close(); } catch (e) {} node = src = stream = actx = null; seg = []; segLen = 0; speaking = false; queue = []; segId++; }
-  return { start, stop, load, feed: onAudio, get ready() { return ready; }, get role() { return role; }, pending: () => ready && (speaking || queue.length > 0 || busy), set role(r) { role = r; } };
+    try { actx && actx.suspend(); } catch (e) {} node = src = stream = null; seg = []; segLen = 0; speaking = false; queue = []; segId++; }
+  return { start, stop, load, feed: onAudio, get ready() { return ready; }, get role() { return role; }, pending: () => ready && (speaking || queue.length > 0 || busy), busyNow: () => speaking || queue.length > 0 || busy, set role(r) { role = r; } };
 })();
 try { window.claude?.use('dictation').then(d => { dict = d; note(); }); window.claude?.use('tts').then(t => { ctts = t; note(); }); } catch (e) {}
 function note() { const v = bestVoice(); $('engineNote').textContent = (teacherLang === 'en' ? `English teacher voice: ${bestVoice('en')?.name || 'none found'}. ` : '') + (qaOn() ? (earMode() === 'combo' ? 'Combo: fast dictation, double-checked by Quran AI' + (qa.ready ? '. ' : ' (Quran AI downloads on first use). ') : qa.ready ? 'Listening with Quran AI (on this device). ' : 'Listening with Quran AI (downloads on first use). ') : dict ? 'Listening with Claude dictation. ' : SR ? 'Listening with your browser’s Arabic speech recognition. ' : 'Speech recognition isn’t available here. Open this page in Chrome, or type below. ') + (v ? `Teacher speaks with ${v.name}.` : ctts ? 'Teacher speaks with a Claude voice.' : 'No Arabic voice on this device.'); }
