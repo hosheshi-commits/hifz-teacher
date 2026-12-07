@@ -103,6 +103,9 @@ body.handsfree #mic{width:88px;height:88px}
 </style>
 </head>
 <body>
+<div id="iosBanner" hidden style="background:var(--frame);color:#fff;padding:12px 16px;font-size:16px;line-height:1.4">
+  <b>Open this page in Safari.</b> On iPhone, only Safari can hear your recitation — Chrome can’t.
+  Tap the share button → <b>Open in Safari</b>, or copy the link into Safari.</div>
 <header>
   <div class="top">
     <div>
@@ -423,6 +426,9 @@ function summary() { const s = Object.values(mistakes).reduce((x, y) => x + y, 0
 /* ---------- ears ---------- */
 const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 let lastErr = '';
+/* Chrome/Firefox/Edge on iPhone can't turn speech into text — only Safari can */
+const IOS_NOT_SAFARI = IS_IOS && /CriOS|FxiOS|EdgiOS|OPiOS|GSA\//.test(navigator.userAgent);
+if (IOS_NOT_SAFARI) document.addEventListener('DOMContentLoaded', () => {}, { once: true });
 /* a small live line showing what the mic is hearing, so you can tell if it's working */
 function showHeard() { const el = $('heardLine'); if (!el) return; const t = (finalTxt + ' ' + partialTxt).trim().split(/\s+/).slice(-8).join(' ');
   el.textContent = (wantOn ? '🎙 ' : '') + (t ? 'Hearing: ' + t : wantOn ? 'Listening… (nothing heard yet)' : '') + (lastErr ? `  · mic error: ${lastErr}` : ''); }
@@ -433,6 +439,7 @@ function note() { const v = bestVoice(); $('engineNote').textContent = (teacherL
 note();
 
 function startEngine() {
+  if (IOS_NOT_SAFARI) { wantOn = false; micUI(false); setStatus('Open this page in Safari', 'On iPhone, Chrome can’t turn speech into text. Safari can.'); return; }
   wantOn = true; resetHeard();
   if (dict) { engine = 'dict';
     if (!dictBound) { dictBound = true;
@@ -470,6 +477,7 @@ const wakeAudio = () => { if (!ac) { try { ac = new (window.AudioContext || wind
 
 /* ---------- controls ---------- */
 $('mic').onclick = () => {
+  if (IOS_NOT_SAFARI) { setStatus('Open this page in Safari', 'On iPhone, Chrome can’t turn speech into text. Safari can.'); return; }
   wakeAudio();
   if (wantOn) { stopEngine(); hush(); state = state === 'done' ? 'done' : 'idle'; setStatus('Paused', 'Tap the mic to keep going. Nothing is checked while paused.'); return; }
   if (state === 'done') restart();
@@ -664,6 +672,7 @@ voiceMode = store('hifz-voice') || 'teacher'; $('voiceSel').value = voiceMode;
 let startS = store('hifz-surah'); if (typeof startS !== 'number' || !SURAHS[startS]) startS = SURAHS.findIndex(s => s.id === 78);
 $('surah').value = startS; loadSurah(startS);
 if (store('hifz-hf')) setMode(true);
+if (IOS_NOT_SAFARI) $('iosBanner').hidden = false;
 window.__t = { get words() { return words; }, match, norm, get pos() { return pos; }, get state() { return state; } };
 }
 </script>
