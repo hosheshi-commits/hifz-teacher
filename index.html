@@ -493,7 +493,7 @@ if (IOS_NOT_SAFARI) document.addEventListener('DOMContentLoaded', () => {}, { on
 /* a small live line showing what the mic is hearing, so you can tell if it's working */
 function showHeard() { const el = $('heardLine'); if (!el) return; const t = (finalTxt + ' ' + partialTxt).trim().split(/\s+/).slice(-8).join(' ');
   let ref = ''; try { if (engine === 'quran' && lastLive && !t) ref = ' Hearing: ' + lastLive.split(' ').slice(-8).join(' '); if (comboOn()) ref = qa.ready ? (lastRef ? `  · Quran AI: ${lastRef.split(' ').slice(-6).join(' ')}` : '  · Quran AI checking') : `  · Quran AI loading ${qaProg}%`; } catch (e) {}
-  el.textContent = (wantOn ? '🎙 ' : '') + (t ? 'Hearing: ' + t : wantOn ? 'Listening… (nothing heard yet)' : '') + ref + (lastErr ? `  · mic error: ${lastErr}` : ''); }
+  el.textContent = (wantOn ? '🎙 ' : '') + (t ? 'Hearing: ' + t : wantOn ? 'Listening… (nothing heard yet)' : '') + ref + (lastErr ? `  · mic error: ${lastErr}` : '') + (wantOn && engine === 'quran' && !t && qa.audioState() !== 'running' ? `  · audio: ${qa.audioState()}` : ''); }
 let skipTxt = '', engine = null, dict = null, wantOn = false, rec = null, webPausing = false;
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 /* ================= Quran AI: on-device, Quran-trained speech recognition =================
@@ -513,7 +513,7 @@ const useQuranAI = () => earMode() === 'quran';
 const comboOn = () => engine !== 'quran' && qa.role === 'referee' && wantOn;
 const qa = (() => {
   let worker = null, ready = false, loading = false, busy = false, stream = null, actx = null, node = null, src = null;
-  let segStarts = {}, role = 'primary', speed = 300, partialId = -1, seg = [], segLen = 0, speaking = false, silentMs = 0, noise = 0.004, segId = 0, lastPartialAt = 0, preroll = [], queue = [];
+  let gotAudio = false, segStarts = {}, role = 'primary', speed = 300, partialId = -1, seg = [], segLen = 0, speaking = false, silentMs = 0, noise = 0.004, segId = 0, lastPartialAt = 0, preroll = [], queue = [];
   const SR16 = 16000;
   const workerSrc = `
     let asr = null;
@@ -582,22 +582,29 @@ const qa = (() => {
   }
   async function start(r = 'primary') {
     role = r; load();
-    /* iPhone only lets audio start during the tap itself, so do this before anything that waits */
-    if (!actx || actx.state === 'closed') actx = new (window.AudioContext || window.webkitAudioContext)();
-    try { actx.resume(); } catch (e) {}
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
     } catch (e) { if (role === 'referee') { role = 'off'; return; } wantOn = false; micUI(false); lastErr = e.name; showHeard(); setStatus('Microphone not allowed', 'Allow the microphone for this site in your browser settings, then tap the mic.'); return; }
+    /* iPhone: the sound system must be created AFTER the mic is opened, or the mic comes through silent */
+    try { actx && actx.state !== 'closed' && actx.close(); } catch (e) {}
+    actx = new (window.AudioContext || window.webkitAudioContext)();
     try { await actx.resume(); } catch (e) {}
     src = actx.createMediaStreamSource(stream); node = actx.createScriptProcessor(2048, 1, 1);
-    node.onaudioprocess = (ev) => onAudio(ev.inputBuffer.getChannelData(0).slice(), actx.sampleRate);
+    gotAudio = false;
+    node.onaudioprocess = (ev) => { gotAudio = true; onAudio(ev.inputBuffer.getChannelData(0).slice(), actx.sampleRate); };
     const sink = actx.createGain(); sink.gain.value = 0; src.connect(node); node.connect(sink); sink.connect(actx.destination);
     seg = []; segLen = 0; speaking = false; queue = []; segId++;
     if (ready) setStatus('Listening…', 'Recite.');
+    /* safety net: if the phone kept the mic silent, the next tap anywhere wakes it */
+    setTimeout(() => { if (!wantOn || engine !== 'quran' || gotAudio) return;
+      setStatus('Tap anywhere to start listening', 'Your phone paused the microphone. One tap wakes it.');
+      const wake = () => { document.removeEventListener('touchend', wake, true); document.removeEventListener('click', wake, true);
+        try { actx && actx.resume(); } catch (e) {} setTimeout(() => { if (gotAudio) setStatus('Listening…', 'Recite.'); }, 600); };
+      document.addEventListener('touchend', wake, true); document.addEventListener('click', wake, true); }, 1800);
   }
   function stop() { try { node && node.disconnect(); src && src.disconnect(); } catch (e) {} try { stream && stream.getTracks().forEach(t => t.stop()); } catch (e) {}
-    try { actx && actx.suspend(); } catch (e) {} node = src = stream = null; seg = []; segLen = 0; speaking = false; queue = []; segId++; }
-  return { start, stop, load, feed: onAudio, get ready() { return ready; }, get role() { return role; }, pending: () => ready && (speaking || queue.length > 0 || busy), busyNow: () => speaking || queue.length > 0 || busy, set role(r) { role = r; } };
+    try { actx && actx.close(); } catch (e) {} node = src = stream = actx = null; seg = []; segLen = 0; speaking = false; queue = []; segId++; }
+  return { start, stop, load, feed: onAudio, get ready() { return ready; }, get role() { return role; }, audioState: () => actx ? actx.state : 'none', pending: () => ready && (speaking || queue.length > 0 || busy), busyNow: () => speaking || queue.length > 0 || busy, set role(r) { role = r; } };
 })();
 try { window.claude?.use('dictation').then(d => { dict = d; note(); }); window.claude?.use('tts').then(t => { ctts = t; note(); }); } catch (e) {}
 function note() { const v = bestVoice(); $('engineNote').textContent = (teacherLang === 'en' ? `English teacher voice: ${bestVoice('en')?.name || 'none found'}. ` : '') + (qaOn() ? (earMode() === 'combo' ? 'Combo: fast dictation, double-checked by Quran AI' + (qa.ready ? '. ' : ' (Quran AI downloads on first use). ') : qa.ready ? 'Listening with Quran AI (on this device). ' : 'Listening with Quran AI (downloads on first use). ') : dict ? 'Listening with Claude dictation. ' : SR ? 'Listening with your browser’s Arabic speech recognition. ' : 'Speech recognition isn’t available here. Open this page in Chrome, or type below. ') + (v ? `Teacher speaks with ${v.name}.` : ctts ? 'Teacher speaks with a Claude voice.' : 'No Arabic voice on this device.'); }
